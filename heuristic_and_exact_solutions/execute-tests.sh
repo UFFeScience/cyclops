@@ -490,9 +490,9 @@ mkdir -p "${temp_dir}"
 #          echo "$f doesn't match" >&2 # this could get noisy if there are a lot of non-matching files
 #      fi
 
-pipenv run python script/run-batch.py \
+python3 script/run-batch.py \
     --instances-file="_instances_desenv.txt" \
-    --algorithms-file="_algorithms_desenv.txt" \
+    --algorithms-file="_algorithms_test.txt" \
     --number-of-iterations=100 \
     --allocation_experiments=4 \
     --repeat 10 \

@@ -21,6 +21,13 @@ start_time = time.time()
 total = 0
 
 
+def init_worker(shared_lock, number_of_runs):
+    """Worker processes do not inherit the global variables when they are spawned, e.g. on macOS."""
+    global global_lock, total
+    global_lock = shared_lock
+    total = number_of_runs
+
+
 def progress_bar(valor):
     global total
     # print(valor.value)
@@ -62,6 +69,12 @@ def exec_command(cmd):
     return p_result
 
 
+def parse_result(line):
+    """Match the last line printed by the solver: 8 numbers, or 14 for GRASP."""
+    number = "([0-9]*[.]?[0-9]*)"
+    return re.search("^" + " ".join([number] * 5) + f" ?{number}" * 9, line)
+
+
 def run(inner_instance: str, task_and_files: str, clouds: str, conflict_graph: str, inner_algorithm: str,
         alpha_time: float, alpha_cost: float, alpha_security: float, alpha_restricted_candidate_list: float,
         number_of_iterations: int, allocation_experiments: int, output_executions_file: str,
@@ -97,7 +110,7 @@ def run(inner_instance: str, task_and_files: str, clouds: str, conflict_graph: s
             if not os.path.isfile(cplex_output_file):
                 open(cplex_output_file, 'w')
             command_list.append('--cplex_output_file=' + cplex_output_file)
-        command = " ".join(command_list)
+        command = shlex.join(command_list)
         # print('Command:\n', command)
         # return
         stdout, stderr = exec_command(command)
@@ -109,24 +122,7 @@ def run(inner_instance: str, task_and_files: str, clouds: str, conflict_graph: s
         # Retorna a última line da saída
         if lines:
             line = lines[-1]
-        regex = "^"
-        regex += "([0-9]*[.]?[0-9]*)"
-        regex += " ([0-9]*[.]?[0-9]*)"
-        regex += " ([0-9]*[.]?[0-9]*)"
-        regex += " ([0-9]*[.]?[0-9]*)"
-        regex += " ([0-9]*[.]?[0-9]*)"
-        regex += " ?([0-9]*[.]?[0-9]*)"
-        regex += " ?([0-9]*[.]?[0-9]*)"
-        regex += " ?([0-9]*[.]?[0-9]*)"
-        regex += " ?([0-9]*[.]?[0-9]*)"
-        regex += " ?([0-9]*[.]?[0-9]*)"
-        regex += " ?([0-9]*[.]?[0-9]*)"
-        regex += " ?([0-9]*[.]?[0-9]*)"
-        regex += " ?([0-9]*[.]?[0-9]*)"
-        regex += " ?([0-9]*[.]?[0-9]*)"
-        # regex += "$"
-        # m = re.search(regex, error.decode(sys.stdout.encoding), re.M)
-        m = re.search(regex, line, re.M)
+        m = parse_result(line)
         of = float("-1")
         makespan = float("-1")
         cost = float("-1")
@@ -153,7 +149,7 @@ def run(inner_instance: str, task_and_files: str, clouds: str, conflict_graph: s
             if "grasp" in inner_algorithm:
                 lsn_time_1 = float(m.group(9))
                 lsn_noi_1 = int(m.group(10))
-                lsn_time_2 = float(m.group(1))
+                lsn_time_2 = float(m.group(11))
                 lsn_noi_2 = int(m.group(12))
                 lsn_time_3 = float(m.group(13))
                 lsn_noi_3 = int(m.group(14))
@@ -202,15 +198,13 @@ def run(inner_instance: str, task_and_files: str, clouds: str, conflict_graph: s
         out_file += f',{lsn_time_3:f}'
         out_file += f',{lsn_noi_3}'
         out_file += f"\n"
-        global_lock.acquire()
-        progress_bar(valor_compartilhado)
-        with open(output_executions_file, "a") as file:
-            file.write(out_file)
-        global_lock.release()
-    except BaseException:
-        print("A-ha!")
+        with global_lock:
+            with open(output_executions_file, "a") as file:
+                file.write(out_file)
+            progress_bar(valor_compartilhado)
+    except Exception:
+        # Do not exit: the pool would wait forever for the result of a dead worker
         traceback.print_exc()
-        exit(1)
 
 
 if __name__ == "__main__":
@@ -347,7 +341,7 @@ if __name__ == "__main__":
     my_valor_compartilhado = manager.Value('i', 0)
     # print('depois')
     total = len(filenames) * len(alphas) * len(algorithms) * len(instances) * args.repeat
-    pool = Pool(processes=1)
+    pool = Pool(processes=1, initializer=init_worker, initargs=(global_lock, total))
     p = re.compile('([0-9]+)_([0-9]+)_([0-9]+)_([0-9]+)_([0-9]+)_([0-9]+)_([0-9a-zA-Z]+)_cloud.vcl')
     contador = 0
     for filename in filenames:
