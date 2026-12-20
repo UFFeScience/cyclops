@@ -27,7 +27,9 @@
 class FileManager {
 public:
     /// Constructor declaration
-    explicit FileManager(size_t, size_t, const std::shared_ptr<ConflictGraph> &);
+    explicit FileManager(const std::vector<double> &file_sizes,
+                         const std::vector<double> &storage_capacities,
+                         const std::shared_ptr<ConflictGraph> &conflict_graph);
 
     /// Pass the file id, and return the storage id where the file is located
     [[nodiscard]] size_t get_file_allocation(size_t) const;
@@ -35,11 +37,22 @@ public:
     ///
     void set_file_allocation(size_t, size_t);
 
-    ///
+    /// Move a file; return false, changing nothing, if a hard constraint or the capacity forbids it
     bool ChangeFileAllocation(size_t file_id, size_t new_storage_id);
 
     ///
     bool FileHasHardConstraintsAgainstVmFiles(size_t, size_t);
+
+    /// True if the storage has enough free space for the file
+    [[nodiscard]] bool HasCapacityFor(size_t file_id, size_t storage_id) const;
+
+    /// True if neither a hard constraint nor the capacity forbids storing the file in the storage
+    [[nodiscard]] bool CanStore(size_t file_id, size_t storage_id);
+
+    /// Files currently stored in the storage
+    [[nodiscard]] const std::list<size_t> &get_stored_files(size_t storage_id) const {
+        return files_distribution_[storage_id];
+    }
 
     ///
     [[nodiscard]] size_t get_file_privacy_exposure() const;
@@ -55,6 +68,15 @@ private:
 
     /// Each position in the vector represents a list of files stored in that storage
     std::vector<std::list<size_t>> files_distribution_;
+
+    /// Size of each file (GB)
+    std::vector<double> file_sizes_;
+
+    /// Capacity of each storage (GB)
+    std::vector<double> storage_capacities_;
+
+    /// Space in use in each storage (GB)
+    std::vector<double> storage_usage_;
 
     ///
     std::shared_ptr<ConflictGraph> conflict_graph_;

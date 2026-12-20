@@ -47,6 +47,10 @@ Solution Grch::ScheduleAvailTasks(std::vector<std::shared_ptr<Activation>> avail
                 auto new_solution = best_solution;
                 auto of = new_solution.ScheduleActivation(activation, vm);
 
+                if (!new_solution.is_feasible()) {
+                    continue;
+                }
+
                 // Select the best VM
                 if ((of < best_of)
                     || (of == best_of
@@ -58,6 +62,12 @@ Solution Grch::ScheduleAvailTasks(std::vector<std::shared_ptr<Activation>> avail
                     best_vm = vm;
                     best_temporary_solution = new_solution;
                 }
+            }
+
+            // No VM can execute the activation, so the choices made so far lead nowhere
+            if (best_of == std::numeric_limits<double>::max()) {
+                best_solution.MarkInfeasible();
+                return best_solution;
             }
 
             // Put the best current solution in the list
@@ -103,14 +113,14 @@ Solution Grch::ScheduleAvailTasks(std::vector<std::shared_ptr<Activation>> avail
  */
 void Grch::Run() {
     DLOG(INFO) << "Executing GRCH (Greedy Randomized Constructive Heuristic) ...";
-    double time_s;
+    double time_s = 0.0;
     Solution best_solution(shared_from_this());
     auto max_iter_without_improve = 10ul;
     auto iter_without_improve = 1ul;
     auto number_of_iterations = 0ul;
     auto best_solution_iteration = 0ul;
-    double best_solution_time;
-    for (auto i = 0ul; i < std::numeric_limits<size_t>::max(); ++i) {
+    double best_solution_time = 0.0;
+    for (auto i = 0ul; i < FLAGS_number_of_iteration; ++i) {
         std::vector<std::shared_ptr<Activation>> activation_list;
         std::vector<std::shared_ptr<Activation>> avail_activations;
         Solution solution(shared_from_this());
@@ -131,7 +141,7 @@ void Grch::Run() {
 
         // The activation_list is sorted by the height(t). While activation_list is not empty do
         DLOG(INFO) << "Doing scheduling";
-        while (!activation_list.empty()) {
+        while (!activation_list.empty() && solution.is_feasible()) {
             auto activation = activation_list.front();  // Get the first activation
 
             /*
@@ -171,6 +181,7 @@ void Grch::Run() {
         }
     }
 
+    CheckSolution(best_solution);
     LOG(INFO) << best_solution;
 
     std::cout << std::fixed << std::setprecision(6)

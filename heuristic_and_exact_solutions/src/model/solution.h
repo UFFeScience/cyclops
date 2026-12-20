@@ -23,6 +23,9 @@
 #include <vector>
 #include <boost/algorithm/string.hpp>
 #include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "src/common/my_random.h"
 #include "src/model/dynamic_file.h"
@@ -73,8 +76,18 @@ public:
         file_manager_.set_file_allocation(position, storage_id);
     }
 
-    /// Calculate de Objective Function of the solution
-    double ObjectiveFunction(bool check_storage = true, bool check_sequence = false);
+    /// Place an output file in \c preferred_vm_id or, if a constraint forbids it, in the closest storage that
+    /// accepts it. Return false if there is none, even after trying to relocate other files.
+    bool PlaceOutputFile(const std::shared_ptr<File> &file, size_t preferred_vm_id);
+
+    /// False if some file could not be stored without breaking a constraint
+    [[nodiscard]] bool is_feasible() const { return feasible_; }
+
+    /// Discard the solution
+    void MarkInfeasible();
+
+    /// Check a complete solution from scratch, and return a description of each violated constraint
+    [[nodiscard]] std::vector<std::string> Validate() const;
 
     /// Schedule the \c activation to be executed at \c virtual_machine
     double ScheduleActivation(const std::shared_ptr<Activation> &activation, const std::shared_ptr<VirtualMachine> &vm);
@@ -87,9 +100,6 @@ public:
 
     /// Schedule the \c activation to be executed at \c virtual_machine
     void AddOrdering(size_t);
-
-    /// Check the files
-    inline bool checkFiles();
 
     ///
     int ComputeTasksHeights(size_t node);
@@ -147,6 +157,18 @@ public:
 protected:
     /// Write this object to the output stream
     std::ostream &Write(std::ostream &os) const;
+
+    /// Store a file that no storage accepts by relocating the files that conflict with it
+    bool RelocateConflictsAndPlace(size_t file_id);
+
+    /// Files moved by a local search step, with the storage each one came from
+    using FileMoves = std::vector<std::pair<size_t, size_t>>;
+
+    /// Move to \c to_vm the dynamic files that \c activation reads or writes in \c from_vm
+    void MoveFilesOfActivation(size_t activation_id, size_t from_vm, size_t to_vm, FileMoves &moves);
+
+    /// Undo the moves, from the last to the first
+    void UndoFileMoves(FileMoves &moves);
 
     /// Computes the time of reading input files for the execution of the \c activation
     size_t ComputeActivationReadTime(const std::shared_ptr<Activation> &,
@@ -218,6 +240,12 @@ protected:
 
     /// Total security exposure of the solution
     double security_exposure_{};
+
+    /// False if some file could not be stored
+    bool feasible_ = true;
+
+    /// True if files of already scheduled activations were relocated, which makes their times stale
+    bool relocated_files_ = false;
 
     /// Objective value based on \c makespan_, \c cost_ and \c security_exposure_
     double objective_value_ = std::numeric_limits<double>::max();

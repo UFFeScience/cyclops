@@ -16,17 +16,32 @@ set(CMAKE_CXX_FLAGS_DEBUG          "${CMAKE_CXX_FLAGS_DEBUG} -Og -ggdb -Wno-unkn
 set(CMAKE_CXX_FLAGS_RELEASE        "${CMAKE_CXX_FLAGS_RELEASE} -DNDEBUG -O3 -flto -Wno-unknown-pragmas")
 set(CMAKE_INCLUDE_SYSTEM_FLAG_CXX  "-isystem ")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/bin")
-set(LINKER_OPTIONS                  -flto -Wl,--no-as-needed)
+
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Type of build" FORCE)
+endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL Darwin)
     set(CMAKE_CXX_FLAGS_DEBUG      "${CMAKE_CXX_FLAGS_DEBUG} -save-temps=obj")
 endif()
 
-find_package(Glog   REQUIRED)
-find_package(gflags REQUIRED)
-find_package(Boost  REQUIRED)
-find_package(CPLEX  REQUIRED)
-include_directories(SYSTEM ${CPLEX_INCLUDE_DIRS})
+# glog and gflags ship CMake packages; fall back to a plain search for the systems where they do not
+find_package(gflags QUIET CONFIG)
+find_package(glog QUIET CONFIG)
+find_package(Boost REQUIRED)
+
+if(TARGET glog::glog)
+    set(GLOG_TARGET glog::glog)
+else()
+    find_library(GLOG_LIBRARY glog REQUIRED)
+    set(GLOG_TARGET ${GLOG_LIBRARY})
+endif()
+if(TARGET gflags)
+    set(GFLAGS_TARGET gflags)
+else()
+    find_library(GFLAGS_LIBRARY gflags REQUIRED)
+    set(GFLAGS_TARGET ${GFLAGS_LIBRARY})
+endif()
 
 # additional cmake options
 include(CMakeToolsHelpers OPTIONAL)
@@ -36,30 +51,56 @@ set(CMAKE_COLOR_MAKEFILE ON)
 # additional include directories (-I in g++).
 include_directories(./)
 
-##### Dependencies
+##### CPLEX (optional, only needed by --algorithm=cplex)
 
-#add_definitions(-DNDEBUG)
-add_definitions(-DIL_STD)
-set(CPLEX_PREFIX_DIR      /opt/ibm/ILOG/CPLEX_Studio221)
-set(CPLEX_INCLUDE_DIR     ${CPLEX_PREFIX_DIR}/cplex/include)
-set(CPLEX_LIBRARIES_DIR   ${CPLEX_PREFIX_DIR}/cplex/lib/x86-64_linux/static_pic)
-set(CONCERT_INCLUDE_DIR   ${CPLEX_PREFIX_DIR}/concert/include)
-set(CONCERT_LIBRARIES_DIR ${CPLEX_PREFIX_DIR}/concert/lib/x86-64_linux/static_pic)
-include_directories(${CPLEX_INCLUDE_DIR} ${CONCERT_INCLUDE_DIR})
-link_directories(${CPLEX_LIBRARIES_DIR} ${CONCERT_LIBRARIES_DIR})
-
-set(gflags_DIR /usr/lib64/cmake/gflags)
-
+set(CPLEX_ROOT /opt/ibm/ILOG/CPLEX_Studio221 CACHE PATH "Directory where CPLEX Studio is installed")
+if(EXISTS ${CPLEX_ROOT}/cplex/include/ilcplex/ilocplex.h)
+    set(CPLEX_FOUND_HERE ON)
+else()
+    set(CPLEX_FOUND_HERE OFF)
+endif()
+option(WITH_CPLEX "Build the exact solution, which needs CPLEX" ${CPLEX_FOUND_HERE})
+message(STATUS "Exact solution (CPLEX): ${WITH_CPLEX}")
 
 ##### sources
 
-file(GLOB         MAIN    "src/main.*")
 file(GLOB_RECURSE HEADERS "src/*/*.h")
 file(GLOB_RECURSE SOURCES "src/*/*.cc")
+if(NOT WITH_CPLEX)
+    list(FILTER HEADERS EXCLUDE REGEX "/cplex\\.h$")
+    list(FILTER SOURCES EXCLUDE REGEX "/cplex\\.cc$")
+endif()
 
 ##### executables
-add_executable(wf_security_greedy.x ${MAIN} ${HEADERS} ${SOURCES} src/statistic/write_to_ttt_file.h)
-target_link_libraries(wf_security_greedy.x ${CPLEX_LIBRARIES} ${GLOG_LIBRARIES} gflags dl)
+add_library(wf_security STATIC ${HEADERS} ${SOURCES})
+target_link_libraries(wf_security PUBLIC ${GLOG_TARGET} ${GFLAGS_TARGET} Boost::boost)
+
+if(WITH_CPLEX)
+    file(GLOB CPLEX_LIBRARY_DIRS ${CPLEX_ROOT}/cplex/lib/*/static_pic ${CPLEX_ROOT}/concert/lib/*/static_pic)
+    find_package(Threads REQUIRED)
+    target_compile_definitions(wf_security PUBLIC WITH_CPLEX IL_STD)
+    target_include_directories(wf_security SYSTEM PUBLIC ${CPLEX_ROOT}/cplex/include ${CPLEX_ROOT}/concert/include)
+    target_link_directories(wf_security PUBLIC ${CPLEX_LIBRARY_DIRS})
+    target_link_libraries(wf_security PUBLIC ilocplex concert cplex Threads::Threads ${CMAKE_DL_LIBS})
+endif()
+
+add_executable(wf_security_greedy.x src/main.cc)
+target_link_libraries(wf_security_greedy.x wf_security)
+
+##### tests
+enable_testing()
+add_executable(solver_test test/solver_test.cc)
+target_link_libraries(solver_test wf_security)
+add_test(NAME solver_test COMMAND solver_test WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(solver_test PROPERTIES TIMEOUT 300)
+
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_FOUND)
+    add_test(NAME schedules_test
+            COMMAND ${Python3_EXECUTABLE} test/schedules_test.py $<TARGET_FILE:wf_security_greedy.x>
+            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+    set_tests_properties(schedules_test PROPERTIES TIMEOUT 1200)
+endif()
 
 ##### auxiliary make directives
 add_custom_target(cpplint

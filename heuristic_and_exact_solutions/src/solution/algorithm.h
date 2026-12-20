@@ -166,6 +166,9 @@ protected:
 	///
     void ComputeFileTransferMatrix();
 
+    /// Terminate the program, without printing a result, if the solution is missing or breaks a constraint
+    static void CheckSolution(const Solution &solution);
+
     ///
     size_t static_file_size_{};
 

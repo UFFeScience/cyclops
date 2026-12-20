@@ -12,8 +12,8 @@
 
 #include "activation_execution_data.h"
 
-ActivationExecutionData::ActivationExecutionData(size_t activations_size, size_t vms_size)
-        : activation_finish_time_(activations_size),
+ActivationExecutionData::ActivationExecutionData(size_t /*activations_size*/, size_t vms_size)
+        : activation_finish_time_(0ul),
           vm_finish_time_(vms_size, 0ul),
           vm_allocation_time_(vms_size, 0ul) {
 

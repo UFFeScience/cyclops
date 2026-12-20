@@ -12,6 +12,7 @@
  */
 
 #include <glog/logging.h>
+#include "src/common/my_random.h"
 #include "src/solution/algorithm.h"
 
 DEFINE_string(tasks_and_files, // NOLINT(cert-err58-cpp)
@@ -27,8 +28,8 @@ DEFINE_string(conflict_graph, // NOLINT(cert-err58-cpp)
               "Conflict Graph configuration file");
 
 DEFINE_string(algorithm, // NOLINT(cert-err58-cpp)
-              "greedy",
-              "Selected algorithm to solve the problem");
+              "grasp",
+              "Selected algorithm to solve the problem: grasp, grch, heft or cplex");
 
 DEFINE_double(alpha_time, // NOLINT(cert-err58-cpp)
               0.4,
@@ -48,7 +49,11 @@ DEFINE_double(alpha_restrict_candidate_list, // NOLINT(cert-err58-cpp)
 
 DEFINE_uint64(number_of_iteration, // NOLINT(cert-err58-cpp)
               100ul,
-              "Number of attempts to build the solution");
+              "Maximum number of attempts to build the solution");
+
+DEFINE_uint64(seed, // NOLINT(cert-err58-cpp)
+              0ul,
+              "Seed of the random numbers, for repeatable executions; 0 picks a different one each time");
 
 DEFINE_uint64(number_of_allocation_experiments, // NOLINT(cert-err58-cpp)
               4ul,
@@ -66,11 +71,15 @@ int main(int argc, char **argv) {
     // Initialise Google's logging library
     ::google::InitGoogleLogging(argv[0]);
 
-    gflags::SetUsageMessage("some usage message");
+    gflags::SetUsageMessage("Schedule a workflow in the cloud under confidentiality constraints");
     gflags::SetVersionString("0.0.1");
     gflags::ParseCommandLineFlags(&argc, &argv, true);
 
     DLOG(INFO) << "Starting ...";
+
+    if (FLAGS_seed != 0ul) {
+        seed_generator(static_cast<std::mt19937::result_type>(FLAGS_seed));
+    }
 
     DLOG(INFO) << "Input File of the Tasks and Files: " << FLAGS_tasks_and_files;
     DLOG(INFO) << "Input File of the Cluster: " << FLAGS_cluster;
