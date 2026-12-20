@@ -17,7 +17,9 @@
 #include <filesystem>
 #include "src/solution/grch.h"
 #include "src/solution/grasp.h"
+#ifdef WITH_CPLEX
 #include "src/solution/cplex.h"
+#endif
 #include "heft.h"
 
 Algorithm::Algorithm() {
@@ -331,7 +333,7 @@ void Algorithm::ReadCluster(const std::string &cluster) {
         int type_id = stoi(strs[0]);
         std::string vm_name = strs[1];
         double slowdown = stod(strs[2]);
-        double storage = stod(strs[3]) * 1024;  // GB to MB
+        double storage = stod(strs[3]);  // GB, the same unit as File::get_size_in_GB()
         double bandwidth = stod(strs[4]);
         double cost = stod(strs[5]);
 
@@ -359,7 +361,7 @@ void Algorithm::ReadCluster(const std::string &cluster) {
 
         int type_id = stoi(strs[0]);
         std::string name = strs[1];
-        double storage = stod(strs[2]) * 1024;  // GB to MB
+        double storage = stod(strs[2]);  // GB, the same unit as File::get_size_in_GB()
         double bandwidth = stod(strs[3]);
         size_t number_of_intervals = 1ul;
         double cost = stod(strs[4]);
@@ -436,6 +438,20 @@ void Algorithm::ReadInputFiles(const std::string &tasks_and_files_file,
         storage_vet_[storage->get_id()] = storage->get_storage();
     }
 
+    // The placement of the static files is part of the input, so it must fit by itself
+    std::vector<double> static_usage(storages_.size(), 0.0);
+    for (const auto &file: files_) {
+        if (auto static_file = std::dynamic_pointer_cast<StaticFile>(file)) {
+            static_usage[static_file->GetFirstVm()] += file->get_size_in_GB();
+        }
+    }
+    for (size_t i = 0ul; i < storages_.size(); ++i) {
+        if (static_usage[i] > storage_vet_[i]) {
+            LOG(FATAL) << "Static files need " << static_usage[i] << " GB on storage " << i << ", which has only "
+                       << storage_vet_[i] << " GB";
+        }
+    }
+
     height_.resize(GetActivationSize(), -1);
     ComputeHeight(id_source_, 0);
 
@@ -462,7 +478,12 @@ std::shared_ptr<Algorithm> Algorithm::ReturnAlgorithm(const std::string &algorit
     if (algorithm == "grch") {
         return std::make_shared<Grch>();
     } else if (algorithm == "cplex") {
+#ifdef WITH_CPLEX
         return std::make_shared<Cplex>();
+#else
+        std::fprintf(stderr, "This binary was built without CPLEX support.\n");
+        std::exit(EXIT_FAILURE);
+#endif
     } else if (algorithm == "grasp") {
         return std::make_shared<Grasp>();
     } else if (algorithm == "heft") {
@@ -492,6 +513,20 @@ void Algorithm::ComputeFileTransferMatrix() {
 
     for (const auto& file : files_) {
         file->PopulateFileTransferMatrix(storages_);
+    }
+}
+
+void Algorithm::CheckSolution(const Solution &solution) {
+    if (!solution.is_feasible() || solution.get_objective_value() == std::numeric_limits<double>::max()) {
+        std::cerr << "No feasible schedule was found." << std::endl;
+        std::exit(EXIT_FAILURE);
+    }
+    auto violations = solution.Validate();
+    for (const auto &violation: violations) {
+        std::cerr << "Invalid schedule: " << violation << std::endl;
+    }
+    if (!violations.empty()) {
+        std::exit(EXIT_FAILURE);
     }
 }
 

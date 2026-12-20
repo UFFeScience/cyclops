@@ -12,12 +12,26 @@
 
 #include "file_manager.h"
 
-FileManager::FileManager(size_t files_size, size_t storages_size, const std::shared_ptr<ConflictGraph> &conflict_graph)
+FileManager::FileManager(const std::vector<double> &file_sizes,
+                         const std::vector<double> &storage_capacities,
+                         const std::shared_ptr<ConflictGraph> &conflict_graph)
         : total_conflict_(0ul),
-          file_allocations_(files_size, std::numeric_limits<size_t>::max()),
-          storages_conflict_(storages_size, 0ul),
-          files_distribution_(storages_size, std::list<size_t>()),
+          file_allocations_(file_sizes.size(), std::numeric_limits<size_t>::max()),
+          storages_conflict_(storage_capacities.size(), 0ul),
+          files_distribution_(storage_capacities.size(), std::list<size_t>()),
+          file_sizes_(file_sizes),
+          storage_capacities_(storage_capacities),
+          storage_usage_(storage_capacities.size(), 0.0),
           conflict_graph_(conflict_graph) {
+}
+
+bool FileManager::HasCapacityFor(size_t file_id, size_t storage_id) const {
+    constexpr double tolerance = 1e-9;  // Absorbs the rounding of repeated additions and subtractions
+    return storage_usage_[storage_id] + file_sizes_[file_id] <= storage_capacities_[storage_id] + tolerance;
+}
+
+bool FileManager::CanStore(size_t file_id, size_t storage_id) {
+    return HasCapacityFor(file_id, storage_id) && !FileHasHardConstraintsAgainstVmFiles(file_id, storage_id);
 }
 
 size_t FileManager::get_file_allocation(size_t file_id) const {
@@ -32,7 +46,12 @@ void FileManager::set_file_allocation(size_t file_id, size_t storage_id) {
         LOG(FATAL) << "Reassign is not permitted";
     }
 
+    if (!HasCapacityFor(file_id, storage_id)) {
+        LOG(FATAL) << "File " << file_id << " does not fit in storage " << storage_id;
+    }
+
     file_allocations_[file_id] = storage_id;
+    storage_usage_[storage_id] += file_sizes_[file_id];
 //    auto sum_of_conflicts = 0ul;
     auto sum_of_conflicts = storages_conflict_[storage_id];
     auto previous_sum = storages_conflict_[storage_id];
@@ -61,6 +80,9 @@ bool FileManager::ChangeFileAllocation(size_t file_id, size_t new_storage_id) {
     auto old_storage_id = file_allocations_[file_id];
     if (old_storage_id == new_storage_id) {
         LOG(FATAL) << "Same storage is not permitted";
+    }
+    if (!HasCapacityFor(file_id, new_storage_id)) {
+        return false;
     }
     auto it = std::find(files_distribution_[old_storage_id].begin(), files_distribution_[old_storage_id].end(),
             file_id);
@@ -93,6 +115,8 @@ bool FileManager::ChangeFileAllocation(size_t file_id, size_t new_storage_id) {
         files_distribution_[old_storage_id].erase(it);
         files_distribution_[new_storage_id].push_back(file_id);
         file_allocations_[file_id] = new_storage_id;
+        storage_usage_[old_storage_id] -= file_sizes_[file_id];
+        storage_usage_[new_storage_id] += file_sizes_[file_id];
     } else {
         LOG(FATAL) << "File ID not found";
     }

@@ -48,7 +48,7 @@ public:
         return slowdown_;
     }
 
-    /// Getter for cost_
+    /// Cost in dollars per second (the input file gives dollars per hour)
     [[nodiscard]] double get_cost() const { return cost_; }
 
     ///
@@ -84,7 +84,7 @@ protected:
     ///
     double slowdown_;
 
-    /// Cost
+    /// Cost in dollars per second
     double cost_;
 };
 

@@ -13,8 +13,6 @@
 
 #include "src/solution/heft.h"
 
-DECLARE_uint64(number_of_iteration);
-
 /* Average computation cost */
 /**
  * Compute the computation cost of a given activation on each virtual machine and return the average of that
@@ -53,25 +51,11 @@ std::vector<size_t> Heft::intersection(std::vector<size_t> v1, std::vector<size_
  * @return
  */
 double Heft::CommunicationCostStatic(size_t activation_id, size_t vm_id) {
-    // TODO: Insert debug message
-    // TODO: use the transfer file computation method
     auto cost = 0.0;
 
-    auto activation = activations_[activation_id];
-    auto target_vm = virtual_machines_[vm_id];
-
-    for (const auto &file : activation->get_input_files()) {
-//        if (auto *static_file = dynamic_cast<StaticFile *>(file)) {
+    for (const auto &file : activations_[activation_id]->get_input_files()) {
         if (auto static_file = std::dynamic_pointer_cast<StaticFile>(file)) {
-            auto origin_vm = virtual_machines_[static_file->GetFirstVm()];
-            auto bandwidth = std::min(origin_vm->get_bandwidth_in_GBps(), target_vm->get_bandwidth_in_GBps());
-
-            // Calculate time
-            if (origin_vm->get_id() != target_vm->get_id()) {
-                cost += ceil(file->get_size_in_GB() / bandwidth);
-            } else {
-                cost = 1.0;
-            }
+            cost += static_cast<double>(file->GetFileTransfer(static_file->GetFirstVm(), vm_id));
         }
     }
 
@@ -95,41 +79,20 @@ double Heft::CommunicationCostOfDynamicFiles(size_t activation_id_i,
                                              size_t activation_id_j,
                                              size_t vm_id_i,
                                              size_t vm_id_j) {
-    // TODO: Insert debug message
-    double cost = 0.0;
-
-    // If VMs are the same, just return zero
-    if (vm_id_i == vm_id_j) {
-        return 1.0;
-    }
-
-    auto activation_i = activations_[activation_id_i];
-    auto activation_j = activations_[activation_id_j];
-
-    auto vm_i = virtual_machines_[vm_id_i];
-    auto vm_j = virtual_machines_[vm_id_j];
-
-    // Get the lowest bandwidth
-    auto bandwidth = std::min(vm_i->get_bandwidth_in_GBps(), vm_j->get_bandwidth_in_GBps());
-
     std::vector<size_t> activation_i_output_files_id;
-    for (const auto& o: activation_i->get_output_files()) {
+    for (const auto& o: activations_[activation_id_i]->get_output_files()) {
         activation_i_output_files_id.push_back(o->get_id());
     }
 
     std::vector<size_t> activation_j_input_files_id;
-    for (const auto& i: activation_j->get_input_files()) {
-        activation_i_output_files_id.push_back(i->get_id());
+    for (const auto& i: activations_[activation_id_j]->get_input_files()) {
+        activation_j_input_files_id.push_back(i->get_id());
     }
 
-    // Get the files that are written by activation i and read by activation j
-    auto common_files = intersection(activation_i_output_files_id, activation_j_input_files_id);
-
-    // Now, sum all the cost (in time) to transfer all those files
-    for (auto file_id: common_files) {
-        auto file = files_[file_id];
-        // TODO: Use the appropriated method
-        cost += ceil(file->get_size_in_GB() / bandwidth);
+    // Sum the time to transfer the files that are written by activation i and read by activation j
+    double cost = 0.0;
+    for (auto file_id: intersection(activation_i_output_files_id, activation_j_input_files_id)) {
+        cost += static_cast<double>(files_[file_id]->GetFileTransfer(vm_id_i, vm_id_j));
     }
 
     return cost;
@@ -167,7 +130,7 @@ double Heft::ComputeAverageCommunicationCost(size_t activation_id_i, size_t acti
 
     // Compute the static file communication cost for each vm.
     for (const auto &vm: virtual_machines_) {
-        static_files_communication_cost = CommunicationCostStatic(activation_id_j, vm->get_id());
+        static_files_communication_cost += CommunicationCostStatic(activation_id_j, vm->get_id());
     }
 
     // Compute the communication between activation i and activation j for each pair of VMs.
@@ -193,48 +156,28 @@ double Heft::ComputeAverageCommunicationCost(size_t activation_id_i, size_t acti
 #pragma ide diagnostic ignored "misc-no-recursion"
 /* Rank of Task*/
 /**
- * Calculate the rank of every activation from the bottom (exit activation) to the top, hence upward.
+ * Calculate the rank of an activation from the bottom (exit activation) to the top, hence upward:
+ *
+ *   rank(i) = average computation cost(i) + max over each successor j of (average communication cost(i, j) + rank(j))
  *
  * @param activation_id
- * @param communication_plus_max_successor_rank_cache
+ * @param rank_cache  Ranks already computed, -1 for the others
  * @return
  */
-double Heft::RankUpward(size_t activation_id, std::vector<double> &communication_plus_max_successor_rank_cache) {
-    // TODO: paste the equation on the documentation
-    auto successors = GetSuccessors(activation_id);
-
-    // Prepare the lambda function to calculate the second term of the equation
-    auto rank = [&](size_t inner_activation_id) {
-        auto communication_cost = ComputeAverageCommunicationCost(activation_id, inner_activation_id);
-        auto successor_rank = RankUpward(inner_activation_id, communication_plus_max_successor_rank_cache);
-
-        return communication_cost + successor_rank;
-    };
-
-    if (!successors.empty()) {
-        auto max_value = 0.0;
-
-        for (auto successor_activation_id: successors) {
-            double communication_plus_successor_rank;
-
-            if (communication_plus_max_successor_rank_cache[successor_activation_id] == -1) {
-                // Get the rank of the successor
-                communication_plus_successor_rank = rank(successor_activation_id);
-                // Store the computed value
-                communication_plus_max_successor_rank_cache[successor_activation_id] = communication_plus_successor_rank;
-            } else {  // Use the cached value for the communication plus the max successor rank.
-                communication_plus_successor_rank = communication_plus_max_successor_rank_cache[successor_activation_id];
-            }
-
-            max_value = std::max(max_value, communication_plus_successor_rank);
-        }
-        // Check if activation_id is source (this ensures that the source activation has the greatest rank)
-//        activation_id == get_id_source() ? max_value *= 2 : max_value;
-        // TODO: See if this is really necessary
-        return ComputeAverageComputationCost(activation_id) + max_value;
-    } else {  // Computation of the exit activation
-        return ComputeAverageComputationCost(activation_id);
+double Heft::RankUpward(size_t activation_id, std::vector<double> &rank_cache) {
+    if (rank_cache[activation_id] >= 0.0) {
+        return rank_cache[activation_id];
     }
+
+    auto max_value = 0.0;
+    for (auto successor_id: GetSuccessors(activation_id)) {
+        // The communication cost depends on both activations, so only the rank of the successor can be reused
+        max_value = std::max(max_value, ComputeAverageCommunicationCost(activation_id, successor_id)
+                                        + RankUpward(successor_id, rank_cache));
+    }
+
+    rank_cache[activation_id] = ComputeAverageComputationCost(activation_id) + max_value;
+    return rank_cache[activation_id];
 }
 #pragma clang diagnostic pop
 
@@ -420,35 +363,6 @@ void Heft::Allocate(size_t activation_id,
     activation_allocation[activation_id] = vm_id;
 }
 
-// Get the next task based on the start time and remove the task
-// if there is no task, return -1
-/**
- *
- *
- * @param orders
- * @return
- */
-static size_t GetNextTask(std::map<size_t, std::vector<Event>> &orders) {
-    auto min_start_time = std::numeric_limits<double>::max();
-    auto activation_id = std::numeric_limits<size_t>::max();
-    auto vm_id = std::numeric_limits<size_t>::max();
-    for (auto info: orders) {
-        if (!info.second.empty()) {
-            if (info.second.begin()->start < min_start_time) {
-                min_start_time = info.second.begin()->start;
-                activation_id = info.second.begin()->id;
-                vm_id = info.first;
-            }
-        }
-    }
-
-    if (activation_id != std::numeric_limits<size_t>::max()) {
-        orders.find(vm_id)->second.erase(orders.find(vm_id)->second.begin());
-    }
-
-    return activation_id;
-}
-
 /**
  * Refs.:
  * 1. https://github.com/VanillaBase1lb/HEFT/blob/main/heft.cpp
@@ -468,7 +382,7 @@ void Heft::Run() {
 
     std::vector<double> end_time(GetActivationSize(), 0.0);
     std::vector<double> ranku(GetActivationSize(), 0.0);
-    std::vector<double> communication_plus_max_successor_rank_cache(GetActivationSize(), -1.0);
+    std::vector<double> rank_cache(GetActivationSize(), -1.0);
 
     std::vector<size_t> activation_on(GetActivationSize(), -1ul);
 
@@ -502,14 +416,17 @@ void Heft::Run() {
     // TODO: ranku vs rank (comment)
     std::for_each(scheduling_list.begin(), scheduling_list.end(), [&](const Activation &activation) {
         auto activation_id = activation.get_id();
-        ranku[activation_id] = RankUpward(activation_id, communication_plus_max_successor_rank_cache);
+        ranku[activation_id] = RankUpward(activation_id, rank_cache);
     });
 
     DLOG(INFO) << "Sorting the activations in a scheduling list by a non-increasing order of ranku values.";
     // TODO: ranku vs rank (comment)
     std::sort(scheduling_list.begin(), scheduling_list.end(),
               [&](const Activation &activation_i, const Activation &activation_j) {
-                  return ranku[activation_i.get_id()] > ranku[activation_j.get_id()];
+                  auto i = activation_i.get_id();
+                  auto j = activation_j.get_id();
+                  // Activations that take no time may have the same rank as their predecessors
+                  return ranku[i] != ranku[j] ? ranku[i] > ranku[j] : height_[i] < height_[j];
               });
 
     DLOG(INFO) << "The upward rank values:";
@@ -533,50 +450,49 @@ void Heft::Run() {
         Allocate(activation.get_id(), activation_on, vm_ids, activation_order, end_time);
     }
 
-    // build allocation
     DLOG(INFO) << "Fulfilling the solution object";
-    // TODO: Allocate directly into the solution object instead of translating one solution into another
+    for (size_t i = 0ul; i < activation_on.size(); ++i) {
+        best_solution.AllocateTask(activations_[i], virtual_machines_[activation_on[i]]);
+    }
+
+    // Build the ordering by start time. The scheduling list respects the precedence, and breaks the ties.
+    std::vector<double> start_time(GetActivationSize(), 0.0);
     for (const auto &pair_key_event : activation_order) {
-        auto vm_id = pair_key_event.first;
-        auto events = pair_key_event.second;
+        for (const auto &event : pair_key_event.second) {
+            start_time[event.id] = event.start;
+        }
+    }
+    std::vector<size_t> ordering;
+    for (const auto &activation : scheduling_list) {
+        auto activation_id = activation.get_id();
+        if (activation_id != get_id_source() && activation_id != get_id_target()) {
+            ordering.push_back(activation_id);
+        }
+    }
+    std::stable_sort(ordering.begin(), ordering.end(), [&](size_t a, size_t b) {
+        return start_time[a] < start_time[b];
+    });
 
-        for (auto event : events) {
-            auto activation = activations_[event.id];
+    best_solution.ClearOrdering();
+    best_solution.AddOrdering(get_id_source());
+    for (auto activation_id : ordering) {
+        best_solution.AddOrdering(activation_id);
+    }
+    best_solution.AddOrdering(get_id_target());
 
-            DLOG(INFO) << "Allocating [" << activation->get_name() << "], [" << activation->get_id() << "], VM[" << vm_id << "]";
-            auto vm = virtual_machines_[vm_id];
-            best_solution.AllocateTask(activation, vm);
-
-            // Update output files;
-            DLOG(INFO) << "Allocating files";
-            for (const auto& out: activation->get_output_files()) {
-                best_solution.SetFileAllocation(out->get_id(), vm_id);
+    // HEFT does not know about confidentiality or capacity: it keeps each output file in the VM that writes it. When a
+    // constraint forbids that, use another storage.
+    for (auto activation_id : ordering) {
+        for (const auto &file : activations_[activation_id]->get_output_files()) {
+            if (!best_solution.PlaceOutputFile(file, activation_on[activation_id])) {
+                CheckSolution(best_solution);
             }
         }
     }
 
-    // Build ordering
-    DLOG(INFO) << "Clear ordering";
-    best_solution.ClearOrdering();
-
-    // Add root
-    best_solution.AddOrdering(this->get_id_source());
-
-    DLOG(INFO) << "Add ordering";
-    auto activation_id = GetNextTask(activation_order);
-
-    do {
-        if (activation_id != get_id_source() && activation_id != get_id_target()) {
-            best_solution.AddOrdering(activation_id);
-        }
-        activation_id = GetNextTask(activation_order);
-    } while (activation_id != std::numeric_limits<size_t>::max());
-
-    // add sink
-    best_solution.AddOrdering(get_id_target());
-
     DLOG(INFO) << "Compute Objective Function";
     best_solution.OptimizedComputeObjectiveFunction();
+    CheckSolution(best_solution);
 
     double time_s = ((double) clock() - (double) t_start) / CLOCKS_PER_SEC;  // Processing time
 

@@ -10,6 +10,11 @@ inline std::mt19937& generator() {
   return gen;
 }
 
+// Make the sequence of random numbers of this thread repeatable.
+inline void seed_generator(std::mt19937::result_type seed) {
+  generator().seed(seed);
+}
+
 // A function to generate integers in the range [min, max]
 template<typename T, std::enable_if_t<std::is_integral_v<T>>* = nullptr>
 T my_rand(T min, T max) {

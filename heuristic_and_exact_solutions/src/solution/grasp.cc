@@ -76,16 +76,16 @@ void Grasp::localSearch(Solution &solution) {
  */
 void Grasp::Run() {
     DLOG(INFO) << "Executing GRASP Heuristic ...";
-    double time_s;
+    double time_s = 0.0;
     Solution best_solution(shared_from_this());
     auto max_iter_without_improve = 10ul;
     auto iter_without_improve = 1ul;
     auto number_of_iterations = 0ul;
     auto best_solution_iteration = 0ul;
-    double best_solution_time;
+    double best_solution_time = 0.0;
     auto baseline = best_solution.get_objective_value();
 
-    for (auto o = 0ul; o < std::numeric_limits<size_t>::max(); ++o) {
+    for (auto o = 0ul; o < FLAGS_number_of_iteration; ++o) {
 
         // 1. Construction phase (GreedyRandomizedAlgorithm)
         std::vector<std::shared_ptr<Activation>> activation_list;
@@ -107,7 +107,7 @@ void Grasp::Run() {
 
         // The activation_list is sorted by the height(t). While activation_list is not empty do
         DLOG(INFO) << "Doing scheduling";
-        while (!activation_list.empty()) {
+        while (!activation_list.empty() && solution.is_feasible()) {
             auto task = activation_list.front();  // Get the first activation
 
             avail_activations.clear();
@@ -128,7 +128,9 @@ void Grasp::Run() {
         DLOG(INFO) << "Scheduling done";
 
         // 2. S ← LocalSearch(S);
-        localSearch(solution);
+        if (solution.is_feasible()) {
+            localSearch(solution);
+        }
 
         // Store the best solution
         if (best_solution.get_objective_value() > solution.get_objective_value()) {
@@ -152,6 +154,7 @@ void Grasp::Run() {
         }
     }
 
+    CheckSolution(best_solution);
     LOG(INFO) << best_solution;
 
     std::cout << std::fixed << std::setprecision(6)

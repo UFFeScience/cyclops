@@ -11,13 +11,26 @@
  */
 
 #include <iostream>
-#include <deque>
+#include <cmath>
 #include <utility>  // Para std::pair
 #include <algorithm>  // Para std::find_if
 #include <iomanip>
 #include "src/model/solution.h"
 
 DECLARE_uint64(number_of_allocation_experiments);
+
+namespace {
+
+std::vector<double> FileSizes(Algorithm &algorithm) {
+    std::vector<double> sizes;
+    sizes.reserve(algorithm.GetFilesSize());
+    for (size_t i = 0ul; i < algorithm.GetFilesSize(); ++i) {
+        sizes.push_back(algorithm.GetFilePerId(i)->get_size_in_GB());
+    }
+    return sizes;
+}
+
+}  // namespace
 
 /**
  * Parameterised constructor.
@@ -27,7 +40,7 @@ DECLARE_uint64(number_of_allocation_experiments);
 Solution::Solution(std::shared_ptr<Algorithm> algorithm)
         : algorithm_(algorithm),
           activation_allocations_(algorithm->GetActivationSize(), std::numeric_limits<size_t>::max()),
-          file_manager_(algorithm->GetFilesSize(), algorithm->GetStorageSize(), algorithm->get_conflict_graph()),
+          file_manager_(FileSizes(*algorithm), algorithm->get_storage_vet(), algorithm->get_conflict_graph()),
           activation_height_(algorithm->GetActivationSize(), -1),
           makespan_(std::numeric_limits<size_t>::max()),
           virtual_machine_cost_(std::numeric_limits<double>::max()),
@@ -222,7 +235,7 @@ double Solution::AccumulateVMCost() {
     for (auto i = 0ul; i < algorithm_->GetVirtualMachineSize(); ++i) {
         auto virtual_machine = algorithm_->GetVirtualMachinePerId(i);
         auto alloc_time = static_cast<double>(activation_execution_data_[ordering_.back()].get_vm_allocation_time(i));
-        vm_cost += ((alloc_time / 3600) * virtual_machine->get_cost());  // Billed per hour
+        vm_cost += alloc_time * virtual_machine->get_cost();  // get_cost() is per second
         DLOG(INFO) << "allocation_vm_queue_[" << i << "]: " << activation_execution_data_[ordering_.back()]
                 .get_vm_allocation_time(i);
         DLOG(INFO) << "virtual_machine->get_cost(): " << virtual_machine->get_cost();
@@ -315,6 +328,28 @@ double Solution::fetch_confidentiality_exposure() const {
     return activation_exposure_ + file_privacy_exposure_;
 }
 
+/**
+ * Compute the objective value. The objective value is composed by three weighted normalized values:
+ *
+ * 1. makespan
+ * 2. cost
+ * 3. security exposure
+ *
+ *   \f[
+ *      \mathrm{min\ \ \ \ \ \ \ }  &
+ *      % makespam
+ *      \alpha_t \cdot (\frac{z^T}{t_{max}}) + & \label{fo1}\\
+ *      % financial cost
+ *       &\alpha_b \cdot (  \sum_{j \in M} \frac{c_{j}^M z^T_{j}}{c_{max}}+ \sum_{j \in B_f} \sum_{l \in L_j} \frac{c^B_{jl} b_{jl}}{c_{max}} +
+ *      \sum_{j \in B_v} \sum_{l \in L_j} \frac{c^B_{jl} q_{jl}}{c_{max}} )+ & \label{fo2}\\
+ *      % security violation penalty
+ *      &\alpha_s \cdot (
+ *      \sum_{i \in N} \sum_{r \in R} \frac{e^{ri}}{s_{max}} +
+ *      \sum_{(d_1,d_2) \in E_s} \frac{p_{d_1d_2} w_{d_1d_2}}{s_{max}}) \label{fo3} &
+ *   \f]
+ *
+ * \retval     objective_value  The sum of the normalized values of makespan, cost and security exposure
+ */
 double Solution::ComputeAndFetchOF() {
 
     double of;
@@ -339,130 +374,6 @@ double Solution::OptimizedComputeObjectiveFunction(size_t start_of_ordering) {
 
     return objective_value_;
 }
-
-/**
- * Compute the objective value. The objective value is composed by three weighted normalized values:
- *
- * 1. makespan
- * 2. cost
- * 3. security exposure
- *
- *   \f[
- *      \mathrm{min\ \ \ \ \ \ \ }  &
- *      % makespam
- *      \alpha_t \cdot (\frac{z^T}{t_{max}}) + & \label{fo1}\\
- *      % financial cost
- *       &\alpha_b \cdot (  \sum_{j \in M} \frac{c_{j}^M z^T_{j}}{c_{max}}+ \sum_{j \in B_f} \sum_{l \in L_j} \frac{c^B_{jl} b_{jl}}{c_{max}} +
- *      \sum_{j \in B_v} \sum_{l \in L_j} \frac{c^B_{jl} q_{jl}}{c_{max}} )+ & \label{fo2}\\
- *      % security violation penalty
- *      &\alpha_s \cdot (
- *      \sum_{i \in N} \sum_{r \in R} \frac{e^{ri}}{s_{max}} +
- *      \sum_{(d_1,d_2) \in E_s} \frac{p_{d_1d_2} w_{d_1d_2}}{s_{max}}) \label{fo3} &
- *   \f]
- *
- * \param[in]  check_storage    Check the storage for capacity
- * \param[in]  check_sequence   Check the correctness of the sequence
- *
- * \retval     objective_value  The sum of the normalized values of makespan, cost and security exposure
- */
-double Solution::ObjectiveFunction(bool check_storage, bool check_sequence) {
-    DLOG(INFO) << "Compute Makespan: check_storage[" << check_storage << "], check_sequence[" << check_sequence << "]";
-
-    if (ordering_.size() != algorithm_->GetActivationSize()) {
-        LOG(FATAL) << "Ordering has a wrong number of elements";
-    }
-
-    if (check_storage && !checkFiles()) {
-        std::cerr << "check file error" << std::endl;
-        throw;
-    }
-
-    objective_value_ = algorithm_->get_alpha_time() * (static_cast<double>(makespan_) / algorithm_->get_makespan_max())
-                       + algorithm_->get_alpha_budget() * (cost_ / algorithm_->get_budget_max())
-                       + algorithm_->get_alpha_security() * (security_exposure_
-                                                             / algorithm_->get_maximum_security_and_privacy_exposure());
-
-    return objective_value_;
-}
-
-// Check and organize the file based on the storage capacity
-/**
- *
- * @return
- */
-bool Solution::checkFiles() {
-    bool flag = true;
-    size_t count = 0;
-
-    std::vector<double> aux_storage(algorithm_->get_storage_vet());
-    std::vector<size_t> aux(algorithm_->GetVirtualMachineSize());
-    iota(aux.begin(), aux.end(), 0);  // 0,1,2,3,4 ... n
-
-    std::unordered_map<size_t, std::vector<size_t>> map_file;
-
-    size_t id_storage;
-    // build file map and compute the storage
-    // for (auto it : data->file_map) {
-    // for (auto it : algorithm_->get_file_map_per_id()) {
-    for (size_t it = 0ul; it < algorithm_->GetFilesSize(); ++it) {
-        std::shared_ptr<File> file = algorithm_->GetFilePerId(it);
-
-        if (std::shared_ptr<DynamicFile> dynamic_file = std::dynamic_pointer_cast<DynamicFile>(file)) {
-            id_storage = file_manager_.get_file_allocation(dynamic_file->get_id());
-            auto f = map_file.insert(std::make_pair(id_storage, std::vector<size_t>()));
-            f.first->second.push_back(dynamic_file->get_id());
-            aux_storage[id_storage] -= dynamic_file->get_size_in_GB();
-        }
-    }
-
-    do {
-        // Sort machines based on the storage capacity
-        std::sort(aux.begin(), aux.end(), [&](const size_t &a, const size_t &b) {
-            return aux_storage[a] < aux_storage[b];
-        });
-
-        if (aux_storage[aux[0ul]] < 0.0) {  // If storage is full, start the file heuristic
-            std::cout << "Starting file heuristic ..." << std::endl;
-            size_t old_vm = aux[0];  // Critical machine
-            size_t new_storage = aux[aux.size() - 1];  // Best machine
-
-            auto vet_file = map_file.find(old_vm)->second;
-
-            double min = std::numeric_limits<double>::max();
-            // size_t min_file = -1;
-            size_t min_file = std::numeric_limits<size_t>::max();
-
-            // Search min file (based on the size of file)
-            for_each(vet_file.begin(), vet_file.end(), [&](size_t i) {
-                std::cout << i << std::endl;
-                std::shared_ptr<File> file = algorithm_->GetFilePerId(i);
-                std::cout << file->get_name() << std::endl;
-                if (file->get_size_in_GB() < min) {
-                    min = file->get_size_in_GB();
-                    min_file = file->get_id();
-                }
-            });
-
-            std::shared_ptr<File> file_min = algorithm_->GetFilePerId(min_file);
-
-            std::cout << file_min->get_name() << std::endl;
-            // MinFile will be moved to machine with more empty space
-            file_manager_.set_file_allocation(file_min->get_id(), new_storage);
-            // Update aux Storage
-            aux_storage[old_vm] += file_min->get_size_in_GB();
-            aux_storage[new_storage] -= file_min->get_size_in_GB();
-            // Update mapFile structure
-            map_file[old_vm].erase(remove(map_file[old_vm].begin(), map_file[old_vm].end(), min_file),
-                                   map_file[old_vm].end());
-            map_file[new_storage].push_back(min_file);
-        } else {
-            flag = false;
-        }
-
-        count++;
-    } while (flag && count < algorithm_->GetFilesSize());
-    return !flag;
-}  // bool Solution::checkFiles() {
 
 /**
  *
@@ -619,10 +530,9 @@ size_t Solution::AllocateOneOutputFileGreedily(const std::shared_ptr<Activation>
         
         // 1. Calculates the File Transfer Time
         size_t write_one_file_time;
-        if (file_manager_.FileHasHardConstraintsAgainstVmFiles(file->get_id(), storage->get_id())) {
-            write_one_file_time = std::numeric_limits<size_t>::max();
+        if (!file_manager_.CanStore(file->get_id(), storage->get_id())) {
             continue;
-        }  // Hard-constraint
+        }  // Hard-constraint or lack of space
 
         write_one_file_time = file->GetFileTransfer(vm->get_id(), storage->get_id());
 
@@ -679,7 +589,12 @@ size_t Solution::AllocateOneOutputFileGreedily(const std::shared_ptr<Activation>
     }
 
     if (best_objective_value == std::numeric_limits<double>::max()) {
-        LOG(FATAL) << "There is no storage available";
+        // The greedy choices made so far left no storage for this file
+        if (!RelocateConflictsAndPlace(file->get_id())) {
+            MarkInfeasible();
+            return 0ul;
+        }
+        return file->GetFileTransfer(vm->get_id(), file_manager_.get_file_allocation(file->get_id()));
     }
 
     DLOG(INFO) << "Allocation of the output File[" << file->get_id() << "] to the Storage[" << best_storage_id << "]";
@@ -756,15 +671,38 @@ size_t Solution::AllocateOutputFiles(const std::shared_ptr<Activation> &activati
         std::shuffle(output_files.begin(), output_files.end(), generator());
     }
 
+    const auto execution_data_before_writing = activation_execution_data_[activation->get_id()];
+
     // For each output file Allocate the storage that impose the minor Write time
     for (auto &file: output_files) {
+        if (!feasible_) {
+            break;
+        }
         if (file_manager_.get_file_allocation(file->get_id()) == std::numeric_limits<size_t>::max()) {
             write_time += AllocateOneOutputFileGreedily(activation, file, vm, start_time, read_time, run_time,
                                                         write_time);
         } else {
             std::shared_ptr<Storage> storage = algorithm_->GetStoragePerId(file_manager_.get_file_allocation(
                     file->get_id()));
-            write_time = file->GetFileTransfer(vm->get_id(), storage->get_id());
+            write_time += file->GetFileTransfer(vm->get_id(), storage->get_id());
+        }
+    }
+
+    if (!feasible_ || relocated_files_) {
+        return write_time;
+    }
+
+    // The random order is only for choosing the storages. The files are written in the order of the activation, the same
+    // one used by PopulateExecutionAndAllocationsTimeVectors(), and that defines until when the other VMs are in use.
+    auto &execution_data = activation_execution_data_[activation->get_id()];
+    execution_data = execution_data_before_writing;
+    auto time = start_time + read_time + run_time;
+    for (const auto &file: activation->get_output_files()) {
+        auto storage_id = file_manager_.get_file_allocation(file->get_id());
+        time += file->GetFileTransfer(vm->get_id(), storage_id);
+        if (storage_id < algorithm_->GetVirtualMachineSize() && storage_id != vm->get_id()) {
+            execution_data.set_vm_allocation_time(storage_id,
+                                                  std::max(time, execution_data.get_vm_allocation_time(storage_id)));
         }
     }
 
@@ -895,6 +833,184 @@ double Solution::ComputeFileSecurityExposureContribution(const std::shared_ptr<S
     return security_exposure;
 }
 
+void Solution::MarkInfeasible() {
+    feasible_ = false;
+    objective_value_ = std::numeric_limits<double>::max();
+}
+
+/**
+ * Store a file that no storage accepts. For each storage, starting from the one with the fewest conflicts, try to
+ * relocate the dynamic files that have a hard conflict with it. Static files never move.
+ *
+ * @param file_id  File to be stored
+ * @return         False if it was not possible, and then no file was moved
+ */
+bool Solution::RelocateConflictsAndPlace(size_t file_id) {
+    std::vector<std::pair<size_t, std::vector<size_t>>> candidates;  // Storage and the files to be relocated
+
+    for (size_t storage_id = 0ul; storage_id < algorithm_->GetStorageSize(); ++storage_id) {
+        std::vector<size_t> blockers;
+        bool movable = true;
+        for (auto stored_id: file_manager_.get_stored_files(storage_id)) {
+            if (algorithm_->get_conflict_graph()->ReturnConflict(file_id, stored_id) < 0) {
+                movable = movable && std::dynamic_pointer_cast<DynamicFile>(algorithm_->GetFilePerId(stored_id));
+                blockers.push_back(stored_id);
+            }
+        }
+        if (movable && !blockers.empty()) {
+            candidates.emplace_back(storage_id, blockers);
+        }
+    }
+    std::stable_sort(candidates.begin(), candidates.end(), [](const auto &a, const auto &b) {
+        return a.second.size() < b.second.size();
+    });
+
+    for (const auto &[storage_id, blockers]: candidates) {
+        FileMoves moves;
+        for (auto blocker_id: blockers) {
+            // Choose the destination that adds the lowest privacy exposure
+            auto best_storage_id = std::numeric_limits<size_t>::max();
+            auto best_exposure = std::numeric_limits<double>::max();
+            for (size_t other_id = 0ul; other_id < algorithm_->GetStorageSize(); ++other_id) {
+                if (other_id == storage_id || !file_manager_.CanStore(blocker_id, other_id)) {
+                    continue;
+                }
+                auto exposure = ComputeFileSecurityExposureContribution(algorithm_->GetStoragePerId(other_id),
+                                                                        algorithm_->GetFilePerId(blocker_id));
+                if (exposure < best_exposure) {
+                    best_exposure = exposure;
+                    best_storage_id = other_id;
+                }
+            }
+            if (best_storage_id == std::numeric_limits<size_t>::max()
+                || !file_manager_.ChangeFileAllocation(blocker_id, best_storage_id)) {
+                break;
+            }
+            moves.emplace_back(blocker_id, storage_id);
+        }
+        if (moves.size() == blockers.size() && file_manager_.CanStore(file_id, storage_id)) {
+            file_manager_.set_file_allocation(file_id, storage_id);
+            relocated_files_ = true;
+            return true;
+        }
+        UndoFileMoves(moves);
+    }
+    return false;
+}
+
+bool Solution::PlaceOutputFile(const std::shared_ptr<File> &file, size_t preferred_vm_id) {
+    if (file_manager_.get_file_allocation(file->get_id()) != std::numeric_limits<size_t>::max()) {
+        return true;  // A static file already has its place
+    }
+
+    auto best_storage_id = std::numeric_limits<size_t>::max();
+    auto best_time = std::numeric_limits<size_t>::max();
+    if (file_manager_.CanStore(file->get_id(), preferred_vm_id)) {
+        best_storage_id = preferred_vm_id;
+    } else {
+        for (size_t storage_id = 0ul; storage_id < algorithm_->GetStorageSize(); ++storage_id) {
+            auto time = file->GetFileTransfer(preferred_vm_id, storage_id);
+            if (time < best_time && file_manager_.CanStore(file->get_id(), storage_id)) {
+                best_time = time;
+                best_storage_id = storage_id;
+            }
+        }
+    }
+
+    if (best_storage_id != std::numeric_limits<size_t>::max()) {
+        file_manager_.set_file_allocation(file->get_id(), best_storage_id);
+        return true;
+    }
+    if (RelocateConflictsAndPlace(file->get_id())) {
+        return true;
+    }
+    MarkInfeasible();
+    return false;
+}
+
+/**
+ * Check every constraint using only the decisions of the solution: allocation of the activations, order of execution,
+ * and allocation of the files. The incremental bookkeeping is compared with the result, not trusted.
+ */
+std::vector<std::string> Solution::Validate() const {
+    std::vector<std::string> violations;
+    const auto not_set = std::numeric_limits<size_t>::max();
+
+    // Each activation is executed once, in some VM
+    std::vector<size_t> position(algorithm_->GetActivationSize(), not_set);
+    for (size_t i = 0ul; i < ordering_.size(); ++i) {
+        if (position[ordering_[i]] != not_set) {
+            violations.push_back("activation " + std::to_string(ordering_[i]) + " is scheduled more than once");
+        }
+        position[ordering_[i]] = i;
+    }
+    for (size_t i = 0ul; i < position.size(); ++i) {
+        if (position[i] == not_set || activation_allocations_[i] >= algorithm_->GetVirtualMachineSize()) {
+            violations.push_back("activation " + std::to_string(i) + " is not scheduled");
+        }
+    }
+    if (!violations.empty()) {
+        return violations;
+    }
+
+    // Precedence
+    for (size_t i = 0ul; i < position.size(); ++i) {
+        for (auto successor: algorithm_->GetSuccessors(i)) {
+            if (position[i] >= position[successor]) {
+                violations.push_back("activation " + std::to_string(successor) + " runs before its predecessor "
+                                     + std::to_string(i));
+            }
+        }
+    }
+
+    // Static files do not move, and the capacity is respected
+    std::vector<double> usage(algorithm_->GetStorageSize(), 0.0);
+    for (size_t i = 0ul; i < algorithm_->GetFilesSize(); ++i) {
+        auto file = algorithm_->GetFilePerId(i);
+        auto storage_id = file_manager_.get_file_allocation(i);
+        if (storage_id >= algorithm_->GetStorageSize()) {
+            violations.push_back("file " + file->get_name() + " is not stored");
+            return violations;
+        }
+        auto static_file = std::dynamic_pointer_cast<StaticFile>(file);
+        if (static_file && static_file->GetFirstVm() != storage_id) {
+            violations.push_back("static file " + file->get_name() + " was moved");
+        }
+        usage[storage_id] += file->get_size_in_GB();
+    }
+    for (size_t i = 0ul; i < usage.size(); ++i) {
+        if (usage[i] > algorithm_->GetStoragePerId(i)->get_storage() + 1e-6) {
+            violations.push_back("storage " + std::to_string(i) + " is over its capacity");
+        }
+    }
+
+    // Hard conflicts
+    for (size_t i = 0ul; i < algorithm_->GetFilesSize(); ++i) {
+        for (size_t j = i + 1ul; j < algorithm_->GetFilesSize(); ++j) {
+            if (file_manager_.get_file_allocation(i) == file_manager_.get_file_allocation(j)
+                && algorithm_->get_conflict_graph()->ReturnConflict(i, j) < 0) {
+                violations.push_back("files " + algorithm_->GetFilePerId(i)->get_name() + " and "
+                                     + algorithm_->GetFilePerId(j)->get_name() + " have a hard conflict");
+            }
+        }
+    }
+
+    // The stored objective value and times match a full evaluation
+    Solution copy = *this;
+    auto objective_value = copy.OptimizedComputeObjectiveFunction();
+    if (std::abs(objective_value - objective_value_) > 1e-9 * std::max(1.0, std::abs(objective_value))) {
+        violations.emplace_back("the objective value does not match a full evaluation");
+    }
+    for (auto activation_id: ordering_) {
+        if (copy.activation_execution_data_[activation_id].get_activation_finish_time()
+            != activation_execution_data_[activation_id].get_activation_finish_time()) {
+            violations.push_back("the finish time of activation " + std::to_string(activation_id) + " is stale");
+        }
+    }
+
+    return violations;
+}
+
 /**
  *
  *
@@ -957,6 +1073,16 @@ double Solution::ScheduleActivation(const std::shared_ptr<Activation> &activatio
     // 1. Calculates the finish_time
     size_t finish_time = CalculateMakespanAndAllocateOutputFiles(activation, vm);
 
+    if (!feasible_) {
+        return objective_value_;
+    }
+
+    // Relocating files changes the times of activations that were already scheduled
+    if (relocated_files_) {
+        relocated_files_ = false;
+        return OptimizedComputeObjectiveFunction();
+    }
+
     // Update auxiliary structures (queue_ and activation_finish_time_)
     // This update is important for the cost calculation
 //    activation_finish_time_[activation->get_id()] = finish_time;
@@ -995,8 +1121,7 @@ double Solution::ScheduleActivation(const std::shared_ptr<Activation> &activatio
         auto vm_allocation_time = activation_execution_data_[activation_id].get_vm_allocation_time(
                 virtual_machine->get_id());
         auto alloc_time = static_cast<double>(vm_allocation_time);
-//        virtual_machine_cost += static_cast<double>(vm_allocation_time) * virtual_machine->get_cost();
-        virtual_machine_cost += (alloc_time / 3600) * virtual_machine->get_cost();
+        virtual_machine_cost += alloc_time * virtual_machine->get_cost();  // get_cost() is per second
 
         DLOG(INFO) << "allocation_vm_queue_[virtual_machine->get_id()]: "
                    << activation_execution_data_[activation_id].get_vm_allocation_time(virtual_machine->get_id());
@@ -1091,159 +1216,67 @@ int Solution::ComputeTasksHeights(size_t node) {
 
 #pragma clang diagnostic pop
 
+void Solution::MoveFilesOfActivation(size_t activation_id, size_t from_vm, size_t to_vm, FileMoves &moves) {
+    auto activation = algorithm_->GetActivationPerId(activation_id);
+
+    auto move = [&](const std::vector<std::shared_ptr<File>> &files) {
+        for (const auto &file: files) {
+            auto file_id = file->get_id();
+            auto already_moved = std::any_of(moves.begin(), moves.end(), [file_id](const auto &my_move) {
+                return my_move.first == file_id;
+            });
+            if (std::dynamic_pointer_cast<DynamicFile>(file)
+                && !already_moved
+                && file_manager_.get_file_allocation(file_id) == from_vm
+                && file_manager_.ChangeFileAllocation(file_id, to_vm)) {
+                moves.emplace_back(file_id, from_vm);
+            }
+        }
+    };
+
+    move(activation->get_input_files());
+    move(activation->get_output_files());
+}
+
+void Solution::UndoFileMoves(FileMoves &moves) {
+    // The reverse order only goes through states that already were valid
+    while (!moves.empty()) {
+        auto [file_id, storage_id] = moves.back();
+        if (!file_manager_.ChangeFileAllocation(file_id, storage_id)) {
+            LOG(FATAL) << "Makes no sense, file should be able to move back";
+        }
+        moves.pop_back();
+    }
+}
+
 /**
  * N1 - Swap-vm
  * For each pair of Activations (i, j), if them both are not assigned to the same VM, swap VMs and recompute O.F.
- * If better O.F. keep it, o.w. undo the swapping and restore O.F. values.
- * @return
+ * If better O.F. keep it, o.w. undo the swapping.
+ * @return True if the solution was improved
  */
 bool Solution::localSearchN1() {
     DLOG(INFO) << "Executing localSearchN1 local search ...";
-    double best_known_of = objective_value_;
-    size_t best_known_makespan = makespan_;
-    double best_known_cost = cost_;
-    double best_known_security_exposure_ = security_exposure_;
+    const double best_known_of = objective_value_;
     for (auto i = 1ul; i < algorithm_->GetActivationSize() - 2ul; i++) {
         for (auto j = i + 2ul; j < algorithm_->GetActivationSize() - 1ul; j++) {
-            if (activation_allocations_[i] != activation_allocations_[j]) {
-                bool was_file_changed;
-                auto i_vm = activation_allocations_[i];
-                auto j_vm = activation_allocations_[j];
-                std::deque<std::pair<size_t, size_t>> files_changed;
-                // Do the swap
-                iter_swap(activation_allocations_.begin() + static_cast<long int>(i),
-                          activation_allocations_.begin() + static_cast<long int>(j));
-                auto i_activation = algorithm_->GetActivationPerId(i);
-                auto i_input_files = i_activation->get_input_files();
-                for (const auto &input_file : i_input_files) {
-                    if (auto dynamic_file = std::dynamic_pointer_cast<DynamicFile>(input_file)) {
-                        auto file_id = dynamic_file->get_id();
-//                        auto file_allocation = file_allocations_[file_id];
-                        auto file_allocation = file_manager_.get_file_allocation(file_id);
-                        if (file_allocation == i_vm) {
-                            auto it = std::find_if(files_changed.begin(), files_changed.end(),
-                                                   [file_id](const std::pair<size_t, size_t>& my_pair) {
-                                                       return my_pair.first == file_id;
-                                                   });
-                            if (it == files_changed.end()) {
-//                                file_allocations_[file_id] = j_vm;
-//                                file_manager_.set_file_allocation(file_id, j_vm);
-                                was_file_changed = file_manager_.ChangeFileAllocation(file_id, j_vm);
-                                if (was_file_changed) {
-                                    files_changed.emplace_back(file_id, file_allocation);
-                                }
-                            }
-                        }
-                    }
-                }
-                auto i_output_files = i_activation->get_output_files();
-                for (const auto &output_file : i_output_files) {
-                    if (auto dynamic_file = std::dynamic_pointer_cast<DynamicFile>(output_file)) {
-                        auto file_id = dynamic_file->get_id();
-//                        auto file_allocation = file_allocations_[file_id];
-                        auto file_allocation = file_manager_.get_file_allocation(file_id);
-                        if (file_allocation == i_vm) {
-                            auto it = std::find_if(files_changed.begin(), files_changed.end(),
-                                                   [file_id](const std::pair<size_t, size_t>& my_pair) {
-                                                       return my_pair.first == file_id;
-                                                   });
-                            if (it == files_changed.end()) {
-//                                file_allocations_[file_id] = j_vm;
-//                                file_manager_.set_file_allocation(file_id, j_vm);
-                                was_file_changed = file_manager_.ChangeFileAllocation(file_id, j_vm);
-                                if (was_file_changed) {
-                                    files_changed.emplace_back(file_id, file_allocation);
-                                }
-                            }
-                        }
-                    }
-                }
-                auto j_activation = algorithm_->GetActivationPerId(j);
-                auto j_input_files = j_activation->get_input_files();
-                for (const auto &input_file : j_input_files) {
-                    if (auto dynamic_file = std::dynamic_pointer_cast<DynamicFile>(input_file)) {
-                        auto file_id = dynamic_file->get_id();
-//                        auto file_allocation = file_allocations_[file_id];
-                        auto file_allocation = file_manager_.get_file_allocation(file_id);
-                        if (file_allocation == j_vm) {
-                            auto it = std::find_if(files_changed.begin(), files_changed.end(),
-                                                   [file_id](const std::pair<size_t, size_t>& my_pair) {
-                                                       return my_pair.first == file_id;
-                                                   });
-                            if (it == files_changed.end()) {
-//                                file_allocations_[file_id] = i_vm;
-//                                file_manager_.set_file_allocation(file_id, i_vm);
-                                was_file_changed = file_manager_.ChangeFileAllocation(file_id, i_vm);
-                                if (was_file_changed) {
-                                    files_changed.emplace_back(file_id, file_allocation);
-                                }
-                            }
-                        }
-                    }
-                }
-                auto j_output_files = j_activation->get_output_files();
-                for (const auto &output_file : j_output_files) {
-                    if (auto dynamic_file = std::dynamic_pointer_cast<DynamicFile>(output_file)) {
-                        auto file_id = dynamic_file->get_id();
-//                        auto file_allocation = file_allocations_[file_id];
-                        auto file_allocation = file_manager_.get_file_allocation(file_id);
-                        if (file_allocation == j_vm) {
-                            auto it = std::find_if(files_changed.begin(), files_changed.end(),
-                                                   [file_id](const std::pair<size_t, size_t>& my_pair) {
-                                                       return my_pair.first == file_id;
-                                                   });
-                            if (it == files_changed.end()) {
-//                                file_allocations_[file_id] = i_vm;
-//                                file_manager_.set_file_allocation(file_id, i_vm);
-                                was_file_changed = file_manager_.ChangeFileAllocation(file_id, i_vm);
-                                if (was_file_changed) {
-                                    files_changed.emplace_back(file_id, file_allocation);
-                                }
-                            }
-                        }
-                    }
-                }
-//                ComputeObjectiveFunction();
-                //
-//                auto it = std::find_if(ordering_.begin(), ordering_.end(), [&](size_t elem) {
-//                    return (elem == ordering_[i]) || (elem == ordering_[j]);
-//                });
-//                auto index = std::distance(ordering_.begin(), it);
-//                OptimizedComputeObjectiveFunction(index);
-                OptimizedComputeObjectiveFunction();
-                DLOG(INFO) << "... localSearchN1 : " << objective_value_ << " < " << best_known_of
-                           << std::endl;
-                if (objective_value_ < best_known_of) {
-                    DLOG(INFO) << "... localSearchN1 : " << objective_value_ << " < " << best_known_of
-                               << std::endl;
-                    DLOG(INFO) << "... ending localSearchN1 local search";
-//                    std::cout << "LS One O.F. " << objective_value_ << std::endl;
+            auto i_vm = activation_allocations_[i];
+            auto j_vm = activation_allocations_[j];
+            if (i_vm != j_vm) {
+                FileMoves moves;
+                std::swap(activation_allocations_[i], activation_allocations_[j]);
+                MoveFilesOfActivation(i, i_vm, j_vm, moves);
+                MoveFilesOfActivation(j, j_vm, i_vm, moves);
+                if (OptimizedComputeObjectiveFunction() < best_known_of) {
+                    DLOG(INFO) << "... localSearchN1 : " << objective_value_ << " < " << best_known_of;
                     return true;
                 }
-
-                // Return elements
-                iter_swap(activation_allocations_.begin() + static_cast<long int>(i),
-                          activation_allocations_.begin() + static_cast<long int>(j));
-                while (!files_changed.empty()) {
-                    auto my_pair = files_changed.front();
-//                    file_allocations_[my_pair.first] = my_pair.second;
-//                    file_manager_.set_file_allocation(my_pair.first, my_pair.second);
-                    was_file_changed = file_manager_.ChangeFileAllocation(my_pair.first, my_pair.second);
-                    if (!was_file_changed) {
-                        LOG(FATAL) << "Makes no sense, file should be able to move back";
-                    }
-                    files_changed.pop_front();
-                }
-                //
-//                OptimizedComputeObjectiveFunction(index);
-//                OptimizedComputeObjectiveFunction();
-                objective_value_ = best_known_of;
-                makespan_ = best_known_makespan;
-                cost_ = best_known_cost;
-                security_exposure_ = best_known_security_exposure_;
+                UndoFileMoves(moves);
+                std::swap(activation_allocations_[i], activation_allocations_[j]);
             }
         }
     }
+    OptimizedComputeObjectiveFunction();  // Discard the values of the last rejected move
     DLOG(INFO) << "... ending localSearchN1 local search";
     return false;
 }
@@ -1251,53 +1284,27 @@ bool Solution::localSearchN1() {
 /**
  * N2 - Swap position
  *
- * @return
+ * Only swaps inside a run of activations with the same height, which have no precedence between them.
+ *
+ * @return True if the solution was improved
  */
 bool Solution::localSearchN2() {
     DLOG(INFO) << "Executing localSearchN2 local search ...";
-    double best_known_of = objective_value_;
-    size_t best_known_makespan = makespan_;
-    double best_known_cost = cost_;
-    double best_known_security_exposure_ = security_exposure_;
-    // for each task, do
+    const double best_known_of = objective_value_;
     for (auto i = 1ul; i < algorithm_->GetActivationSize() - 2ul; i++) {
-        auto task_i = ordering_[i];
-        for (auto j = i + 2ul; j < algorithm_->GetActivationSize() - 1ul; j++) {
-            auto task_j = ordering_[j];
-            if (activation_height_[task_i] == activation_height_[task_j]) {
-                // Do the swap
-                iter_swap(ordering_.begin() + static_cast<long int>(i), ordering_.begin() + static_cast<long int>(j));
-//                ComputeObjectiveFunction();
-//
-//                auto it = std::find_if(ordering_.begin(), ordering_.end(), [&](size_t elem) {
-//                    return (elem == ordering_[i]) || (elem == ordering_[j]);
-//                });
-//                auto index = std::distance(ordering_.begin(), it);
-//                OptimizedComputeObjectiveFunction(index);
-                OptimizedComputeObjectiveFunction();
-                DLOG(INFO) << "new objective value " << objective_value_ << " i " << i << " j " << j << std::endl;
-                if (objective_value_ < best_known_of) {
-                    DLOG(INFO) << "... localSearchN2 : " << objective_value_ << " < " << best_known_of
-                               << std::endl;
-                    DLOG(INFO) << "... ending localSearchN2 local search";
-//                    std::cout << "LS Two O.F. " << objective_value_ << std::endl;
-                    return true;
-                }
-                // Return elements
-                iter_swap(ordering_.begin() + static_cast<long int>(i), ordering_.begin() + static_cast<long int>(j));
-                //
-//                OptimizedComputeObjectiveFunction(index);
-//                ComputeObjectiveFunction();
-//                OptimizedComputeObjectiveFunction();
-                objective_value_ = best_known_of;
-                makespan_ = best_known_makespan;
-                cost_ = best_known_cost;
-                security_exposure_ = best_known_security_exposure_;
-            } else {
+        for (auto j = i + 1ul; j < algorithm_->GetActivationSize() - 1ul; j++) {
+            if (activation_height_[ordering_[i]] != activation_height_[ordering_[j]]) {
                 break;
             }
+            std::swap(ordering_[i], ordering_[j]);
+            if (OptimizedComputeObjectiveFunction() < best_known_of) {
+                DLOG(INFO) << "... localSearchN2 : " << objective_value_ << " < " << best_known_of;
+                return true;
+            }
+            std::swap(ordering_[i], ordering_[j]);
         }
     }
+    OptimizedComputeObjectiveFunction();  // Discard the values of the last rejected move
     DLOG(INFO) << "... ending localSearchN2 local search";
     return false;
 }
@@ -1305,109 +1312,28 @@ bool Solution::localSearchN2() {
 /**
  * N3 = Move-1 Element
  *
- * @return
+ * @return True if the solution was improved
  */
 bool Solution::localSearchN3() {
-
     DLOG(INFO) << "Executing localSearchN3 local search ...";
-    double best_known_of = objective_value_;
-    size_t best_known_makespan = makespan_;
-    double best_known_cost = cost_;
-    double best_known_security_exposure_ = security_exposure_;
+    const double best_known_of = objective_value_;
     for (auto i = 1ul; i < algorithm_->GetActivationSize() - 1ul; ++i) {
-        bool was_file_changed;
-        std::deque<std::pair<size_t, size_t>> files_changed;
         auto old_vm_id = activation_allocations_[i];
         for (auto new_vm_id = 0ul; new_vm_id < algorithm_->GetVirtualMachineSize(); new_vm_id++) {
             if (old_vm_id != new_vm_id) {
+                FileMoves moves;
                 activation_allocations_[i] = new_vm_id;
-                auto i_activation = algorithm_->GetActivationPerId(i);
-                auto i_input_files = i_activation->get_input_files();
-                for (const auto &input_file : i_input_files) {
-                    if (auto dynamic_file = std::dynamic_pointer_cast<DynamicFile>(input_file)) {
-                        auto file_id = dynamic_file->get_id();
-//                        auto file_allocation = file_allocations_[file_id];
-                        auto file_allocation = file_manager_.get_file_allocation(file_id);
-                        if (file_allocation == old_vm_id) {
-                            auto it = std::find_if(files_changed.begin(), files_changed.end(),
-                                                   [file_id](const std::pair<size_t, size_t>& my_pair) {
-                                                       return my_pair.first == file_id;
-                                                   });
-                            if (it == files_changed.end()) {
-//                                file_allocations_[file_id] = old_vm_id;
-//                                file_manager_.set_file_allocation(file_id, old_vm_id);
-                                was_file_changed = file_manager_.ChangeFileAllocation(file_id, new_vm_id);
-                                if (was_file_changed) {
-                                    files_changed.emplace_back(file_id, file_allocation);
-                                }
-                            }
-                        }
-                    }
-                }
-                auto i_output_files = i_activation->get_output_files();
-                for (const auto &output_file : i_output_files) {
-                    if (auto dynamic_file = std::dynamic_pointer_cast<DynamicFile>(output_file)) {
-                        auto file_id = dynamic_file->get_id();
-//                        auto file_allocation = file_allocations_[file_id];
-                        auto file_allocation = file_manager_.get_file_allocation(file_id);
-                        if (file_allocation == old_vm_id) {
-                            auto it = std::find_if(files_changed.begin(), files_changed.end(),
-                                                   [file_id](const std::pair<size_t, size_t>& my_pair) {
-                                                       return my_pair.first == file_id;
-                                                   });
-                            if (it == files_changed.end()) {
-//                                file_allocations_[file_id] = old_vm_id;
-//                                file_manager_.set_file_allocation(file_id, old_vm_id);
-                                was_file_changed = file_manager_.ChangeFileAllocation(file_id, new_vm_id);
-                                if (was_file_changed) {
-                                    files_changed.emplace_back(file_id, file_allocation);
-                                }
-                            }
-                        }
-                    }
-                }
-//                ComputeObjectiveFunction();
-                //
-//                auto it = std::find_if(ordering_.begin(), ordering_.end(), [&](size_t elem) {
-//                    return elem == ordering_[i];
-//                });
-//                auto index = std::distance(ordering_.begin(), it);
-//                OptimizedComputeObjectiveFunction(index);
-                OptimizedComputeObjectiveFunction();
-//                makespan_ = of_makespan;
-//                cost_ = of_cost;
-//                security_exposure_ = of_security_exposure;
-//                objective_value_ = of;
-                DLOG(INFO) << "new objective value " << objective_value_ << " i " << i << " new_vm_id " << new_vm_id << std::endl;
-                if (objective_value_ < best_known_of) {
-                    DLOG(INFO) << "... localSearchN3 : " << objective_value_ << " < " << best_known_of
-                               << std::endl;
-                    DLOG(INFO) << "... ending localSearchN3 local search";
-//                    std::cout << "LS Three O.F. " << objective_value_ << std::endl;
+                MoveFilesOfActivation(i, old_vm_id, new_vm_id, moves);
+                if (OptimizedComputeObjectiveFunction() < best_known_of) {
+                    DLOG(INFO) << "... localSearchN3 : " << objective_value_ << " < " << best_known_of;
                     return true;
                 }
-                // Change back
+                UndoFileMoves(moves);
                 activation_allocations_[i] = old_vm_id;
-                while (!files_changed.empty()) {
-                    auto my_pair = files_changed.front();
-//            file_allocations_[my_pair.first] = my_pair.second;
-//            file_manager_.set_file_allocation(my_pair.first, my_pair.second);
-                    was_file_changed = file_manager_.ChangeFileAllocation(my_pair.first, my_pair.second);
-                    if (!was_file_changed) {
-                        LOG(FATAL) << "Makes no sense, file should be able to move back";
-                    }
-                    files_changed.pop_front();
-                }
-                //
-//                OptimizedComputeObjectiveFunction(index);
-//                OptimizedComputeObjectiveFunction();
-                objective_value_ = best_known_of;
-                makespan_ = best_known_makespan;
-                cost_ = best_known_cost;
-                security_exposure_ = best_known_security_exposure_;
             }
         }
     }
+    OptimizedComputeObjectiveFunction();  // Discard the values of the last rejected move
     DLOG(INFO) << "... ending localSearchN3 local search";
     return false;
 }
